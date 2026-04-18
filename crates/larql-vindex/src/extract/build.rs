@@ -20,6 +20,31 @@ fn write_floats(w: &mut impl Write, data: &[f32], dtype: StorageDtype) -> Result
     Ok(bytes.len() as u64)
 }
 
+/// Get a contiguous f32 slice from a WeightArray.
+/// Falls back to collecting into a Vec when the array is non-contiguous
+/// (e.g. after transpose from GGUF dequantization).
+enum ContiguousData<'a> {
+    Borrowed(&'a [f32]),
+    Owned(Vec<f32>),
+}
+
+impl<'a> std::ops::Deref for ContiguousData<'a> {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        match self {
+            ContiguousData::Borrowed(s) => s,
+            ContiguousData::Owned(v) => v,
+        }
+    }
+}
+
+fn contiguous_data(arr: &WeightArray) -> ContiguousData<'_> {
+    match arr.as_slice() {
+        Some(s) => ContiguousData::Borrowed(s),
+        None => ContiguousData::Owned(arr.iter().copied().collect()),
+    }
+}
+
 /// Simple ISO 8601 timestamp without chrono dependency.
 pub(crate) fn chrono_now() -> String {
     let d = std::time::SystemTime::now()
@@ -348,8 +373,8 @@ pub use crate::extract::callbacks::IndexBuildCallbacks;
                     };
                     features_per_expert = w_gate.shape()[0];
                     total_features += features_per_expert;
-                    let data = w_gate.as_slice().unwrap();
-                    layer_bytes += write_floats(&mut gate_file, data, dtype)?;
+                    let data = contiguous_data(w_gate);
+                    layer_bytes += write_floats(&mut gate_file, &data, dtype)?;
                 }
 
                 // Also include shared expert if present
@@ -357,8 +382,8 @@ pub use crate::extract::callbacks::IndexBuildCallbacks;
                     if let Some(w_gate) = weights.tensors.get(&shared_key) {
                         let n = w_gate.shape()[0];
                         total_features += n;
-                        let data = w_gate.as_slice().unwrap();
-                        layer_bytes += write_floats(&mut gate_file, data, dtype)?;
+                        let data = contiguous_data(w_gate);
+                        layer_bytes += write_floats(&mut gate_file, &data, dtype)?;
                     }
                 }
 
@@ -381,8 +406,8 @@ pub use crate::extract::callbacks::IndexBuildCallbacks;
                     None => continue,
                 };
                 let num_features = w_gate.shape()[0];
-                let data = w_gate.as_slice().unwrap();
-                let length = write_floats(&mut gate_file, data, dtype)?;
+                let data = contiguous_data(w_gate);
+                let length = write_floats(&mut gate_file, &data, dtype)?;
                 layer_infos.push(VindexLayerInfo {
                     layer,
                     num_features,
@@ -402,8 +427,8 @@ pub use crate::extract::callbacks::IndexBuildCallbacks;
         // ── 2. Write embeddings (binary f32) ──
         callbacks.on_stage("embeddings");
         let embed_path = output_dir.join("embeddings.bin");
-        let embed_data = weights.embed.as_slice().unwrap();
-        let embed_bytes = crate::config::dtype::encode_floats(embed_data, dtype);
+        let embed_data = contiguous_data(&weights.embed);
+        let embed_bytes = crate::config::dtype::encode_floats(&embed_data, dtype);
         std::fs::write(&embed_path, &embed_bytes)?;
         callbacks.on_stage_done("embeddings", 0.0);
 
@@ -500,12 +525,16 @@ pub use crate::extract::callbacks::IndexBuildCallbacks;
                 let col = chunk_logits.column(feat - batch_start);
                 let mut scores: Vec<(usize, f32)> = col.iter().copied().enumerate().collect();
 
+                // NaN-safe comparisons: treat NaN as smallest value
+                let cmp_f32 = |a: &(usize, f32), b: &(usize, f32)| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                };
                 let k = down_top_k.min(scores.len());
                 if k > 0 && k < scores.len() {
-                    scores.select_nth_unstable_by(k, |a, b| b.1.partial_cmp(&a.1).unwrap());
+                    scores.select_nth_unstable_by(k, cmp_f32);
                 }
                 scores.truncate(k);
-                scores.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                scores.sort_unstable_by(cmp_f32);
 
                 let top_k_entries: Vec<TopKEntry> = scores
                     .into_iter()

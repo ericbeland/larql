@@ -23,6 +23,14 @@ struct MmapShard {
     mmap: memmap2::Mmap,
 }
 
+/// Get a contiguous f32 slice from an Array2, copying if non-contiguous.
+fn contiguous_slice(arr: &Array2<f32>) -> std::borrow::Cow<'_, [f32]> {
+    match arr.as_slice() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(arr.iter().copied().collect()),
+    }
+}
+
 /// Build a vindex by streaming from safetensors files (no full model load).
 ///
 /// Peak memory: embeddings + 1 layer of gate/down weights at a time.
@@ -182,8 +190,8 @@ pub fn build_vindex_streaming(
                 if let Some(tensor) = get_tensor_f32(&shard_mmaps, &tensor_index, &gate_key)? {
                     features_per_expert = tensor.shape()[0];
                     total_features += features_per_expert;
-                    let data = tensor.as_slice().unwrap();
-                    layer_bytes += write_floats(&mut gate_file, data, dtype)?;
+                    let data = contiguous_slice(&tensor);
+                    layer_bytes += write_floats(&mut gate_file, &data, dtype)?;
                 }
             }
 
@@ -196,12 +204,45 @@ pub fn build_vindex_streaming(
                 offset += layer_bytes;
             }
         } else {
-            // Dense: single gate matrix per layer
+            // Dense: single gate matrix per layer.
+            // Check for fused gate_up first (e.g., GLM4).
             let gate_key = normalize_key(&arch.ffn_gate_key(layer), prefixes);
-            if let Some(tensor) = get_tensor_f32(&shard_mmaps, &tensor_index, &gate_key)? {
+            let fused_key = arch.ffn_fused_gate_up_key(layer)
+                .map(|k| normalize_key(&k, prefixes));
+
+            // For BitNet models, look up the weight_scale scalar
+            let gate_scale = if cfg.is_bitnet {
+                let scale_key = gate_key.replace(".weight", ".weight_scale");
+                get_scalar_f32(&shard_mmaps, &tensor_index, &scale_key).unwrap_or(1.0)
+            } else { 1.0 };
+
+            // Try fused gate_up tensor first, split to get gate half
+            let gate_tensor = if let Some(ref fk) = fused_key {
+                if let Some(fused) = get_tensor_f32_bitnet(
+                    &shard_mmaps, &tensor_index, fk, cfg.is_bitnet, gate_scale,
+                )? {
+                    // First half is gate
+                    let half = fused.shape()[0] / 2;
+                    Some(fused.slice(ndarray::s![..half, ..]).to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // Fall back to separate gate tensor
+            let gate_tensor = match gate_tensor {
+                Some(t) => Some(t),
+                None => get_tensor_f32_bitnet(
+                    &shard_mmaps, &tensor_index, &gate_key, cfg.is_bitnet, gate_scale,
+                )?,
+            };
+
+            if let Some(tensor) = gate_tensor {
                 let num_features = tensor.shape()[0];
-                let data = tensor.as_slice().unwrap();
-                let length = write_floats(&mut gate_file, data, dtype)?;
+                let data = contiguous_slice(&tensor);
+                let length = write_floats(&mut gate_file, &data, dtype)?;
                 layer_infos.push(VindexLayerInfo {
                     layer, num_features, offset, length,
                     num_experts: None, num_features_per_expert: None,
@@ -227,16 +268,16 @@ pub fn build_vindex_streaming(
                 .unwrap_or_default();
 
             if let Some(tensor) = get_tensor_f32(&shard_mmaps, &tensor_index, &router_key)? {
-                let data = tensor.as_slice().unwrap();
-                let bytes = crate::config::dtype::encode_floats(data, dtype);
+                let data = contiguous_slice(&tensor);
+                let bytes = crate::config::dtype::encode_floats(&data, dtype);
                 router_file.write_all(&bytes)?;
             }
 
             // Also try router bias
             let bias_key = router_key.replace(".weight", ".bias");
             if let Some(tensor) = get_tensor_f32(&shard_mmaps, &tensor_index, &bias_key)? {
-                let data = tensor.as_slice().unwrap();
-                let bytes = crate::config::dtype::encode_floats(data, dtype);
+                let data = contiguous_slice(&tensor);
+                let bytes = crate::config::dtype::encode_floats(&data, dtype);
                 // Write bias after weight for each layer
                 router_file.write_all(&bytes)?;
             }
@@ -251,8 +292,8 @@ pub fn build_vindex_streaming(
     let embed = get_tensor_f32(&shard_mmaps, &tensor_index, &embed_key)?
         .ok_or_else(|| VindexError::MissingTensor(embed_key.clone()))?;
     let vocab_size = embed.shape()[0];
-    let embed_data = embed.as_slice().unwrap();
-    let embed_bytes = crate::config::dtype::encode_floats(embed_data, dtype);
+    let embed_data = contiguous_slice(&embed);
+    let embed_bytes = crate::config::dtype::encode_floats(&embed_data, dtype);
     std::fs::write(output_dir.join("embeddings.bin"), &embed_bytes)?;
     callbacks.on_stage_done("embeddings", 0.0);
 
@@ -306,7 +347,11 @@ pub fn build_vindex_streaming(
             mats
         } else {
             let down_key = normalize_key(&arch.ffn_down_key(layer), prefixes);
-            match get_tensor_f32(&shard_mmaps, &tensor_index, &down_key)? {
+            let down_scale = if cfg.is_bitnet {
+                let scale_key = down_key.replace(".weight", ".weight_scale");
+                get_scalar_f32(&shard_mmaps, &tensor_index, &scale_key).unwrap_or(1.0)
+            } else { 1.0 };
+            match get_tensor_f32_bitnet(&shard_mmaps, &tensor_index, &down_key, cfg.is_bitnet, down_scale)? {
                 Some(t) => vec![t],
                 None => { callbacks.on_layer_done("down", layer, 0.0); continue; }
             }
@@ -472,6 +517,18 @@ fn get_tensor_f32(
     index: &HashMap<String, (usize, String)>,
     key: &str,
 ) -> Result<Option<Array2<f32>>, VindexError> {
+    get_tensor_f32_bitnet(shards, index, key, false, 1.0)
+}
+
+/// Load a 2D tensor as f32. If `is_bitnet` and the tensor is uint8,
+/// dequantize using the ternary unpacking formula.
+fn get_tensor_f32_bitnet(
+    shards: &[MmapShard],
+    index: &HashMap<String, (usize, String)>,
+    key: &str,
+    is_bitnet: bool,
+    scale: f32,
+) -> Result<Option<Array2<f32>>, VindexError> {
     let (shard_idx, tensor_name) = match index.get(key) {
         Some(v) => v,
         None => return Ok(None),
@@ -485,6 +542,17 @@ fn get_tensor_f32(
 
     let shape = view.shape();
     if shape.len() != 2 { return Ok(None); }
+
+    // BitNet: uint8-packed ternary weights
+    if is_bitnet && view.dtype() == safetensors::Dtype::U8 {
+        let rows_packed = shape[0];
+        let cols = shape[1];
+        let out_rows = rows_packed * 4;
+        let data = larql_models::quant::bitnet::dequantize(view.data(), rows_packed, cols, scale);
+        let arr = Array2::from_shape_vec((out_rows, cols), data)
+            .map_err(|e| VindexError::Parse(e.to_string()))?;
+        return Ok(Some(arr));
+    }
 
     let data = match view.dtype() {
         safetensors::Dtype::F32 => {
@@ -500,6 +568,28 @@ fn get_tensor_f32(
     let arr = Array2::from_shape_vec((shape[0], shape[1]), data)
         .map_err(|e| VindexError::Parse(e.to_string()))?;
     Ok(Some(arr))
+}
+
+/// Read a scalar (0D or 1D-with-1-element) tensor as f32.
+fn get_scalar_f32(
+    shards: &[MmapShard],
+    index: &HashMap<String, (usize, String)>,
+    key: &str,
+) -> Option<f32> {
+    let (shard_idx, tensor_name) = index.get(key)?;
+    let st = safetensors::SafeTensors::deserialize(&shards[*shard_idx].mmap).ok()?;
+    let view = st.tensor(tensor_name).ok()?;
+    let data: Vec<f32> = match view.dtype() {
+        safetensors::Dtype::F32 => {
+            view.data().chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        }
+        safetensors::Dtype::BF16 => crate::format::quant::half::decode_bf16(view.data()),
+        safetensors::Dtype::F16 => crate::format::quant::half::decode_f16(view.data()),
+        _ => return None,
+    };
+    data.first().copied()
 }
 
 fn normalize_key(key: &str, prefixes: &[&str]) -> String {
