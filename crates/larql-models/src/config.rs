@@ -110,6 +110,9 @@ pub struct ModelConfig {
     /// Number of layers at the end of the model that share KV from earlier layers.
     /// E.g., 20 means the last 20 layers reuse KV cache from earlier source layers.
     pub num_kv_shared_layers: Option<usize>,
+    /// BitNet 1.58-bit ternary quantization. When true, linear weights are packed
+    /// as uint8 (4 ternary values per byte) and need dequantization at load time.
+    pub is_bitnet: bool,
 }
 
 /// Architecture-specific behavior. Describes how a model is structured
@@ -202,6 +205,14 @@ pub trait ModelArchitecture: Send + Sync {
     }
     fn ffn_down_key(&self, layer: usize) -> String {
         format!("{}mlp.down_proj.weight", self.layer_prefix(layer))
+    }
+
+    /// Fused gate+up projection key (e.g., GLM4's `mlp.gate_up_proj.weight`).
+    /// When Some, the tensor has shape [2*intermediate, hidden] with the first
+    /// half being gate and the second half being up. Loading code should split
+    /// this into separate gate and up tensors.
+    fn ffn_fused_gate_up_key(&self, _layer: usize) -> Option<String> {
+        None
     }
 
     /// Layer norm weight keys.

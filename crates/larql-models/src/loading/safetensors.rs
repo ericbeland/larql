@@ -113,10 +113,50 @@ pub fn load_model_dir(path: impl AsRef<Path>) -> Result<ModelWeights, ModelError
                 }
             }
         } else {
-            // Standard float path
+            let is_bitnet = arch.config().is_bitnet;
+
+            // First pass: collect weight_scale scalars for BitNet models
+            let mut scales: HashMap<String, f32> = HashMap::new();
+            if is_bitnet {
+                for (name, view) in st.tensors() {
+                    if name.ends_with("weight_scale") {
+                        if let Ok(d) = tensor_to_f32(&view) {
+                            if let Some(&val) = d.first() {
+                                let key = normalize_key(&name, prefixes);
+                                scales.insert(key, val);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Main loading pass
             for (name, view) in st.tensors() {
                 let key = normalize_key(&name, prefixes);
                 let shape = view.shape();
+
+                // BitNet: dequantize uint8-packed ternary weights
+                if is_bitnet && view.dtype() == safetensors::Dtype::U8 && shape.len() == 2 {
+                    let rows_packed = shape[0];
+                    let cols = shape[1];
+                    let out_rows = rows_packed * 4;
+                    // Find the matching weight_scale
+                    let scale_key = key.replace(".weight", ".weight_scale");
+                    let scale = scales.get(&scale_key).copied().unwrap_or(1.0);
+                    let data = crate::quant::bitnet::dequantize(
+                        view.data(), rows_packed, cols, scale);
+                    let arr = Array2::from_shape_vec((out_rows, cols), data)
+                        .map_err(|e| ModelError::Parse(e.to_string()))?;
+                    tensors.insert(key, arr.into_shared());
+                    continue;
+                }
+
+                // Skip weight_scale tensors (already consumed above)
+                if is_bitnet && name.ends_with("weight_scale") {
+                    continue;
+                }
+
+                // Standard float path
                 let data = match tensor_to_f32(&view) {
                     Ok(d) => d,
                     Err(_) => continue,
@@ -132,6 +172,23 @@ pub fn load_model_dir(path: impl AsRef<Path>) -> Result<ModelWeights, ModelError
                     0 => { vectors.insert(key, data); }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    // Split fused gate_up tensors into separate gate and up entries.
+    // Models like GLM4 store gate and up as a single [2*intermediate, hidden]
+    // tensor. LARQL expects them as separate keys.
+    let cfg = arch.config();
+    for layer in 0..cfg.num_layers {
+        if let Some(fused_key) = arch.ffn_fused_gate_up_key(layer) {
+            if let Some(fused) = tensors.remove(&fused_key) {
+                let rows = fused.shape()[0];
+                let half = rows / 2;
+                let gate = fused.slice(ndarray::s![..half, ..]).to_owned();
+                let up = fused.slice(ndarray::s![half.., ..]).to_owned();
+                tensors.insert(arch.ffn_gate_key(layer), gate.into_shared());
+                tensors.insert(arch.ffn_up_key(layer), up.into_shared());
             }
         }
     }

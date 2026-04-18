@@ -7,6 +7,7 @@ use crate::architectures::gemma2::Gemma2Arch;
 use crate::architectures::gemma3::Gemma3Arch;
 use crate::architectures::gemma4::Gemma4Arch;
 use crate::architectures::generic::GenericArch;
+use crate::architectures::glm4::Glm4Arch;
 use crate::architectures::gpt_oss::GptOssArch;
 use crate::architectures::granite::GraniteArch;
 use crate::architectures::llama::LlamaArch;
@@ -66,6 +67,8 @@ pub fn detect_from_json(config: &serde_json::Value) -> Box<dyn ModelArchitecture
         "mixtral" => Box::new(MixtralArch::from_config(model_config)),
         // GPT-OSS (MoE, MXFP4 packed experts)
         "gpt_oss" => Box::new(GptOssArch::from_config(model_config)),
+        // GLM-4 family (fused gate_up, attention bias)
+        t if t.starts_with("glm4") || t.starts_with("glm-4") => Box::new(Glm4Arch::from_config(model_config)),
         // Qwen family (dense and MoE share same keys)
         t if t.starts_with("qwen") => Box::new(QwenArch::from_config(model_config)),
         // DeepSeek family (MoE + MLA)
@@ -204,6 +207,16 @@ fn parse_model_config(config: &serde_json::Value) -> ModelConfig {
         .map(|v| v as usize)
         .filter(|&v| v > 0);
 
+    // BitNet 1.58-bit ternary quantization
+    let is_bitnet = config.get("is_bitnet_config")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || config.get("quantization_config")
+            .and_then(|qc| qc.get("quant_method"))
+            .and_then(|v| v.as_str())
+            .map(|s| s == "bitnet")
+            .unwrap_or(false);
+
     ModelConfig {
         model_type,
         num_layers,
@@ -237,6 +250,7 @@ fn parse_model_config(config: &serde_json::Value) -> ModelConfig {
         attention_k_eq_v,
         per_layer_embed_dim,
         num_kv_shared_layers,
+        is_bitnet,
     }
 }
 

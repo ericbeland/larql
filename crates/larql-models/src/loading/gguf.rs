@@ -194,11 +194,14 @@ impl GgufFile {
 
             match info.n_dims {
                 2 => {
-                    // GGUF stores in row-major, dims[0] = rows, dims[1] = cols
+                    // GGUF stores 2D weights as (in_features, out_features) — the transpose
+                    // of HuggingFace convention (out_features, in_features).
+                    // We transpose to match HF layout, which the rest of LARQL expects.
                     let rows = info.dims[0] as usize;
                     let cols = info.dims[1] as usize;
                     let arr = Array2::from_shape_vec((rows, cols), floats)
                         .map_err(|e| ModelError::Parse(format!("tensor {}: {}", info.name, e)))?;
+                    let arr = arr.t().to_owned();  // transpose: (in, out) → (out, in)
                     tensors.insert(key, arr.into_shared());
                 }
                 1 => {
@@ -423,10 +426,23 @@ fn read_array_element(r: &mut impl Read, elem_type: u32) -> Result<GgufValue, Mo
 // ═══════════════════════════════════════════════════════════════
 
 fn tensor_data_size(tensor_type: u32, n_elements: usize) -> Result<usize, ModelError> {
+    // Try Q1_0 first, then fall back to GGML
+    if tensor_type == crate::quant::q1_0::TYPE_Q1_0
+        || tensor_type == crate::quant::q1_0::TYPE_Q1_0_G128 {
+        return crate::quant::q1_0::tensor_data_size(tensor_type, n_elements);
+    }
     crate::quant::ggml::tensor_data_size(tensor_type, n_elements)
 }
 
 fn dequantize(data: &[u8], tensor_type: u32, n_elements: usize) -> Result<Vec<f32>, ModelError> {
+    // Try Q1_0 first, then fall back to GGML
+    match tensor_type {
+        crate::quant::q1_0::TYPE_Q1_0 =>
+            return crate::quant::q1_0::dequantize_q1_0(data, n_elements),
+        crate::quant::q1_0::TYPE_Q1_0_G128 =>
+            return crate::quant::q1_0::dequantize_q1_0_g128(data, n_elements),
+        _ => {}
+    }
     crate::quant::ggml::dequantize(data, tensor_type, n_elements)
 }
 
